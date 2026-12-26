@@ -88,6 +88,7 @@ class Bot:
         self.trade_count = 0            # fills seen (orders sent as fallback)
         self.orders_sent = 0
         self.client_counter = 0
+        self.warmup = 0                 # batches with seq < warmup: no trading
 
     # ---------- parsing helpers ----------
     def _price(self, symbol, raw):
@@ -157,12 +158,20 @@ class Bot:
                 self.symbols.append(name)
             self.closes.setdefault(name, [])
         self.symbols.sort()
-        cap = _num(_first(msg, ("capital", "capital_quote_units",
-                                "starting_capital", "initial_cash", "cash")))
+        cap_raw = _first(msg, ("capital", "capital_quote_units",
+                               "starting_capital", "initial_cash", "cash"))
+        if isinstance(cap_raw, dict):
+            cap = _num(_first(cap_raw, ("quote_units", "units", "amount")))
+        else:
+            cap = _num(cap_raw)
         if cap and cap > 0:
             # capital may arrive in dollars (10000) or quote units (1e10)
             self.capital = cap if cap >= 1_000_000 else cap * MICRO
-        self._ingest_warmup(_first(msg, ("warmup_bars", "warmup", "history")))
+        warm = _first(msg, ("warmup_bars", "warmup", "history"))
+        if isinstance(warm, (int, float)) and not isinstance(warm, bool):
+            self.warmup = max(0, int(warm))   # seq < warmup: reply, no trades
+        else:
+            self._ingest_warmup(warm)
 
     def _positions(self, account):
         """Return {symbol: qty_units_float} from dict-or-list positions."""
@@ -252,14 +261,18 @@ class Bot:
 
     # ---------- main decision ----------
     def on_batch(self, msg):
-        seq = _num(_first(msg, ("seq", "sequence", "step", "index", "bar_index")), 0)
-        seq = int(seq)
+        raw_seq = _num(_first(msg, ("seq", "sequence", "step", "index", "bar_index")), 0)
+        raw_seq = int(raw_seq)
         bars = _first(msg, ("bars", "candles", "ohlc"), []) or []
         if isinstance(bars, dict):
             bars = [{"symbol": k, **(v if isinstance(v, dict) else {})}
                     for k, v in bars.items()]
         for bar in bars:
             self._ingest_bar(bar)
+        if raw_seq < self.warmup:
+            # warm-up batch: record bars, trading closed, still reply
+            return {"type": "reply", "seq": raw_seq, "orders": []}
+        seq = raw_seq - self.warmup   # live bar index 0..71
         self._on_fills(_first(msg, ("fills", "executions", "trades")), seq)
 
         account = _first(msg, ("account", "portfolio", "state"), {}) or {}
@@ -323,9 +336,10 @@ class Bot:
             if qty <= 0:
                 return False
             self.client_counter += 1
+            # qty/notional go as STRINGS of integer units: schema-strict
             orders.append({"side": "sell",
                            "client_id": "cf-%d-%s-s%d" % (seq, sym, self.client_counter),
-                           "symbol": sym, "qty": qty,
+                           "symbol": sym, "qty": str(qty),
                            "max_slippage_bps": SLIPPAGE_BPS})
             self.last_sell_seq[sym] = seq
             self.orders_sent += 1
@@ -355,7 +369,7 @@ class Bot:
             self.client_counter += 1
             orders.append({"side": "buy",
                            "client_id": "cf-%d-%s-b%d" % (seq, sym, self.client_counter),
-                           "symbol": sym, "notional_quote_units": notional,
+                           "symbol": sym, "notional_quote_units": str(notional),
                            "max_slippage_bps": SLIPPAGE_BPS})
             cash -= notional
             pos_value[sym] = current + notional
@@ -472,7 +486,7 @@ class Bot:
                               key=lambda s: self.entry_seq.get(s, seq))
                 add_sell(stalest, 1.0)
 
-        return {"type": "reply", "seq": seq, "orders": orders[:MAX_ORDERS]}
+        return {"type": "reply", "seq": raw_seq, "orders": orders[:MAX_ORDERS]}
 
 
 def main():
@@ -485,26 +499,26 @@ def main():
         try:
             msg = json.loads(line)
         except Exception:
-            out.write(json.dumps({"type": "reply", "seq": 0, "orders": []}) + "\n")
-            out.flush()
-            continue
+            continue          # malformed line: no reply, never crash
         if not isinstance(msg, dict):
-            out.write(json.dumps({"type": "reply", "seq": 0, "orders": []}) + "\n")
-            out.flush()
             continue
         mtype = str(_first(msg, ("type", "kind", "event"), "")).lower()
-        try:
-            if mtype in ("done", "end", "finish", "stop"):
-                break
-            if mtype in ("hello", "init", "start", "config") or "symbols" in msg:
+        if mtype in ("done", "end", "finish", "stop"):
+            break
+        if mtype in ("hello", "init", "start", "config"):
+            try:
                 bot.on_hello(msg)
-                continue
-            # anything else with bars/seq is a batch
+            except Exception:
+                pass          # a hello must never kill the loop
+            continue          # hello gets no reply
+        if mtype != "batch" and "bars" not in msg:
+            continue          # unknown message: no reply
+        try:
             reply = bot.on_batch(msg)
         except Exception:
             seq = _num(_first(msg, ("seq", "sequence", "step", "index")), 0)
             reply = {"type": "reply", "seq": int(seq or 0), "orders": []}
-        out.write(json.dumps(reply) + "\n")
+        out.write(json.dumps(reply, separators=(",", ":"), sort_keys=True) + "\n")
         out.flush()
     return 0
 

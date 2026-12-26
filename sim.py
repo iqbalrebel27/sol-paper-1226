@@ -105,13 +105,23 @@ def run_once(regime, seed):
         proc.stdin.write(json.dumps(msg) + "\n")
         proc.stdin.flush()
 
-    warmup = []
-    for t in range(WARMUP):
-        warmup.extend(bars_at(paths, t))
+    # real harness protocol: capital dict, warmup_bars = count, then
+    # warm-up batches (seq < warmup, reply with no orders) + live batches
     send({"type": "hello",
           "symbols": [{"symbol": s, "price_scale": 6, "qty_scale": 6}
                       for s in SYMBOLS],
-          "capital": CAPITAL, "warmup_bars": warmup})
+          "capital": {"quote_units": str(CAPITAL), "quote_scale": 6},
+          "fees": {"min_notional_quote_units": str(MICRO)},
+          "warmup_bars": WARMUP})
+    for wseq in range(WARMUP):
+        send({"type": "batch", "seq": wseq, "bars": bars_at(paths, wseq),
+              "fills": [],
+              "account": {"cash_quote_units": str(CAPITAL),
+                          "equity_quote_units": str(CAPITAL),
+                          "positions": []}})
+        wreply = json.loads(proc.stdout.readline())
+        assert wreply["type"] == "reply" and wreply["seq"] == wseq, wreply
+        assert wreply["orders"] == [], wreply   # trading closed in warm-up
 
     cash = float(CAPITAL)
     positions = {}          # symbol -> qty (real units)
@@ -125,7 +135,8 @@ def run_once(regime, seed):
             sym = order["symbol"]
             open_px = paths[sym][t - 1]
             if order["side"] == "buy":
-                notional = min(order["notional_quote_units"], cash)
+                assert isinstance(order["notional_quote_units"], str), order
+                notional = min(int(order["notional_quote_units"]), cash)
                 if notional < MICRO:
                     continue
                 eff = open_px * (1 + SLIP)
@@ -137,7 +148,8 @@ def run_once(regime, seed):
                               "qty": int(qty * MICRO)})
                 trades += 1
             else:
-                qty = min(order["qty"] / MICRO, positions.get(sym, 0.0))
+                assert isinstance(order["qty"], str), order
+                qty = min(int(order["qty"]) / MICRO, positions.get(sym, 0.0))
                 if qty <= 0:
                     continue
                 eff = open_px * (1 - SLIP)
@@ -152,14 +164,17 @@ def run_once(regime, seed):
         equity = cash + sum(q * paths[s][t] * MICRO
                             for s, q in positions.items())
         equity_curve.append(equity)
-        send({"type": "batch", "seq": seq, "bars": bars_at(paths, t),
+        raw_seq = WARMUP + seq
+        send({"type": "batch", "seq": raw_seq, "bars": bars_at(paths, t),
               "fills": fills,
-              "account": {"cash": int(cash), "equity": int(equity),
-                          "positions": [{"symbol": s, "qty": int(q * MICRO)}
+              "account": {"cash_quote_units": str(int(cash)),
+                          "equity_quote_units": str(int(equity)),
+                          "positions": [{"symbol": s, "qty": str(int(q * MICRO)),
+                                         "cost_quote_units": "0"}
                                         for s, q in sorted(positions.items())]}})
         line = proc.stdout.readline()
         reply = json.loads(line)
-        assert reply["type"] == "reply" and reply["seq"] == seq, reply
+        assert reply["type"] == "reply" and reply["seq"] == raw_seq, reply
         assert len(reply["orders"]) <= 16
         order_log.append(line.strip())
         pending = reply["orders"]
